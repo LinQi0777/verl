@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import math
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -597,3 +599,55 @@ def test_trainer_adapter_reads_pr9047_idle_ratio_and_extra_pool_rejection():
     assert adapter.read_trainer_metrics().trainer_idle_ratio == 0.2 and adapter.read_rollouter_idle_ratio() == 0.7
     t.resource_pool_manager.resource_pool_dict["reward_pool"] = object()
     assert adapter.read_topology(_int_rollout()).placement_invalid
+
+
+def _logged_decision():
+    s = _snapshot()
+    d = el.decide(s, _prior(s), _SHADOW)
+    return s, replace(d, observation_age_seconds=math.nan, plan=replace(d.plan, expected_savings_seconds=math.inf))
+
+
+def test_format_decision_log_record_sanitizes_non_finite_and_sets_applied_false():
+    record = el.format_decision_log_record(*_logged_decision())
+    json.dumps(record, allow_nan=False)
+    assert record["applied"] is False and record["observation_age_seconds"] is None
+    assert record["plan"]["expected_savings_seconds"] is None
+
+
+def test_shadow_decision_logger_emits_strict_json_and_writes_jsonl(tmp_path, caplog):
+    path = tmp_path / "logs" / "decisions.jsonl"
+    logger = el.ShadowDecisionLogger(log_path=str(path))
+    for _ in range(2):
+        logger.emit(*_logged_decision())
+    lines = path.read_text().splitlines()
+    assert len(lines) == 2 and [json.loads(line) for line in lines] == list(logger.records)
+    assert "NaN" not in lines[0] and "Infinity" not in lines[0]
+    assert lines[0] in caplog.text
+
+
+def test_shadow_decision_logger_swallows_oserror_and_bounds_ring_buffer(tmp_path, caplog):
+    args = _logged_decision()
+    logger = el.ShadowDecisionLogger(log_path=str(tmp_path))
+    logger.emit(*args)
+    assert "Failed to append" in caplog.text
+    quiet = el.ShadowDecisionLogger(enabled=False, log_path=str(tmp_path / "disabled"))
+    for version in range(260):
+        quiet.emit(args[0], replace(args[1], weight_version=version))
+    assert len(quiet.records) == 256 and quiet.records[0]["weight_version"] == 4
+    assert not (tmp_path / "disabled").exists()
+
+
+def test_decision_to_metrics_drops_non_finite_values():
+    _, decision = _logged_decision()
+    metrics = el.decision_to_metrics(decision)
+    assert metrics["separate_async/elasticity/should_resize"] == 1.0
+    assert all(math.isfinite(v) for v in metrics.values())
+    assert not any(key.endswith(("observation_age_seconds", "expected_savings_seconds")) for key in metrics)
+
+
+def test_format_decision_log_record_includes_pending_plan_freshness_check():
+    args = _logged_decision()
+    assert "pending_plan_check" not in el.format_decision_log_record(*args)
+    check = el.PlanValidationResult(False, "cancel", ("membership_changed",))
+    record = el.format_decision_log_record(*args, pending_plan_check=check)
+    assert record["pending_plan_check"] == {"valid": False, "action": "cancel", "reasons": ["membership_changed"]}

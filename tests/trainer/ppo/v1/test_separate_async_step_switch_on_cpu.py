@@ -22,6 +22,7 @@ enough, with the remaining mini-batches served by the standalone pool alone.
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from hydra import compose, initialize_config_module
@@ -30,6 +31,7 @@ from omegaconf import OmegaConf
 import verl.trainer.ppo.v1.trainer_base as base_module
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
+from verl.trainer.ppo.v1 import elasticity as el
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
@@ -1212,3 +1214,126 @@ def test_separate_async_init_rejects_elasticity_step_switch_overlap(monkeypatch)
 def test_separate_async_init_rejects_replica_minimums_exceeding_gpus(monkeypatch):
     with pytest.raises(ValueError, match="minimums exceed total_gpus=16"):
         _construct_trainer(monkeypatch, enable_switch=False, elasticity={"mode": "shadow", "min_train_replicas": 2})
+
+
+def _shadow_trainer(monkeypatch, mode="shadow"):
+    trainer = _construct_trainer(monkeypatch, enable_switch=False, elasticity={"mode": mode})
+    trainer.config.actor_rollout_ref.actor.update(
+        {"strategy": "fsdp2", "fsdp_config": {"fsdp_size": 4}, "use_dynamic_bsz": True}
+    )
+    trainer.config.actor_rollout_ref.rollout.n = 3
+    trainer.actor_rollout_wg = SimpleNamespace(device_ids=tuple(range(8)), workers=[])
+    trainer.curr_step_profile = False
+    trainer.current_mode = HybridEngineMode.TRAINER
+    trainer.global_steps, trainer.parameter_sync_step, trainer.total_training_steps = 5, 4, 20
+    trainer.timing_raw = {"update_actor": 4 * 62.6}
+    trainer._step_sample_wait_seconds = 0.0
+    trainer.standalone_checkpoint_manager = SimpleNamespace(
+        update_weights=Mock(return_value={"sync": 1}), wait_for_weight_update=Mock()
+    )
+
+    def loader(partition, consumption_version):
+        assert partition == "train" and consumption_version == trainer.global_steps + 1
+        return dict(
+            sampleable_groups=64,
+            outstanding_groups=80,
+            unfinished_sessions=10,
+            completed_groups_in_window=64,
+            window_duration_seconds=85.2,
+            consumption_version=consumption_version,
+            observed_at=trainer_module.time.time(),
+        )
+
+    def pool(name, timeout_seconds):
+        assert name == LLMServerManager.STANDALONE_POOL and timeout_seconds > 0
+        return dict(
+            pool_present=True,
+            total_replicas=8,
+            active_replicas=8,
+            total_inflight_requests=8,
+            replica_ids=tuple(range(8)),
+            replica_devices=tuple((i, (8 + i,)) for i in range(8)),
+            inflight_by_replica=tuple((i, 1) for i in range(8)),
+            max_concurrent_requests_per_replica=16,
+            observed_at=trainer_module.time.time(),
+        )
+
+    trainer.streaming_dataloader = SimpleNamespace(get_elasticity_metrics=loader)
+    trainer.llm_server_manager = SimpleNamespace(get_elasticity_metrics=pool)
+    return trainer
+
+
+def test_step_end_shadow_mode_observes_decides_and_never_mutates_allocation(monkeypatch):
+    t = _shadow_trainer(monkeypatch)
+    before = OmegaConf.to_container(t.config)
+    t.on_step_end()
+    assert t._elasticity_pending_plan is None
+    t.global_steps += 1
+    t.on_step_end()
+    assert t._elasticity_pending_plan.direction == "expand_train"
+    assert t._elasticity_shadow_logger.records[-1]["applied"] is False
+    assert t._pending_sync_metrics["separate_async/elasticity/should_resize"] == 1.0
+    assert t._pending_sync_metrics["sync"] == 1 and t.standalone_checkpoint_manager.update_weights.call_count == 2
+    assert OmegaConf.to_container(t.config) == before and t._elasticity_generation == 0
+
+
+def test_step_end_shadow_mode_rechecks_pending_plan_via_validate_plan_freshness(monkeypatch):
+    t = _shadow_trainer(monkeypatch)
+    check = Mock(wraps=el.validate_plan_freshness)
+    monkeypatch.setattr(el, "validate_plan_freshness", check)
+    t.on_step_end()
+    t.global_steps += 1
+    t.on_step_end()
+    prior = t._elasticity_pending_plan
+    assert prior is not None and not check.called
+    t.global_steps += 1
+    t.on_step_end()
+    assert check.call_count == 1 and check.call_args.args[0] is prior
+    record = t._elasticity_shadow_logger.records[-1]
+    assert record["pending_plan_check"]["action"] == "cancel" and not record["applied"]
+
+
+@pytest.mark.parametrize("mode", ["manual", "auto"])
+def test_step_end_manual_auto_warn_once_and_stay_read_only(monkeypatch, caplog, mode):
+    t = _shadow_trainer(monkeypatch, mode)
+    t.on_step_end()
+    t.global_steps += 1
+    t.on_step_end()
+    assert caplog.text.count("is read-only until") == 1
+    assert all(row["mode"] == mode and row["applied"] is False for row in t._elasticity_shadow_logger.records)
+    assert t._elasticity_generation == 0
+
+
+def test_step_end_contains_ray_actor_error_and_resets_pressure(monkeypatch, caplog):
+    t = _shadow_trainer(monkeypatch)
+    t.on_step_end()
+    assert t._elasticity_history.sustained_pressure_steps == 1
+    observer = t._get_elasticity_observer()
+    observer.observe = Mock(
+        side_effect=[trainer_module.ray.exceptions.RayActorError(), KeyboardInterrupt(), SystemExit()]
+    )
+    t.on_step_end()
+    assert t._elasticity_history.sustained_pressure_steps == 0 and t._pending_sync_metrics == {"sync": 1}
+    assert "Skipping shadow elasticity" in caplog.text
+    for exc in (KeyboardInterrupt, SystemExit):
+        with pytest.raises(exc):
+            t.on_step_end()
+
+
+def test_step_end_rebuilds_observer_on_handle_swap_and_tracks_validation_flag(monkeypatch):
+    monkeypatch.setattr(PPOTrainer, "_balanced_batches", lambda self, batch, **kwargs: iter([batch]))
+    t = _shadow_trainer(monkeypatch)
+    batch = SimpleNamespace(extra_info={"force_group_size": 2})
+    dispatch = t._balanced_batches(batch, mesh_name="actor", model_config={}, extra_info={"force_group_size": 4})
+    assert next(dispatch) is batch and batch.extra_info["force_group_size"] == 2 and t._elasticity_force_group_size == 4
+    observer = t._get_elasticity_observer()
+    assert t._get_elasticity_observer() is observer
+    for attr in ("streaming_dataloader", "llm_server_manager"):
+        setattr(t, attr, SimpleNamespace(**vars(getattr(t, attr))))
+        assert t._get_elasticity_observer() is not observer
+        observer = t._get_elasticity_observer()
+    t.on_validate_begin()
+    t.on_step_end()
+    assert t._elasticity_shadow_logger.records[-1]["reason"] == "lifecycle_busy"
+    t.on_validate_end()
+    assert not t._elasticity_validation_active

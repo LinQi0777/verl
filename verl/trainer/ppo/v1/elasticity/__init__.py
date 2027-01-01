@@ -38,6 +38,11 @@ from .policy import (
     estimate_current_rates,
     validate_plan_freshness,
 )
+from .shadow import (
+    ShadowDecisionLogger,
+    decision_to_metrics,
+    format_decision_log_record,
+)
 from .types import (
     ActorIncarnation,
     AllocationObservation,
@@ -86,6 +91,7 @@ __all__ = [
     "RolloutPoolObserverProtocol",
     "ScenarioEstimate",
     "SeparateAsyncTrainerObserverAdapter",
+    "ShadowDecisionLogger",
     "StreamingDataloaderObserverAdapter",
     "TrainerMetrics",
     "TrainerObserverProtocol",
@@ -96,10 +102,12 @@ __all__ = [
     "collect_missing_optional_metrics",
     "compute_tool_wait_discount",
     "decide",
+    "decision_to_metrics",
     "derive_ray_device_namespace_and_ids",
     "detect_bottleneck",
     "enumerate_candidate_allocations",
     "estimate_current_rates",
+    "format_decision_log_record",
     "select_donor_devices",
     "validate_device_map",
     "validate_elasticity_config",
