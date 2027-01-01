@@ -20,8 +20,15 @@ Utility classes for manage and request LLM servers:
 
 import asyncio
 import logging
+import math
 import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -47,6 +54,252 @@ from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_c
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+class _BoundedBlockingExecutor:
+    """Keep blocking PG/GCS calls off the event loop and refuse retries while a stalled read runs."""
+
+    def __init__(self, max_workers=2, prefix="elasticity_gcs"):
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=prefix)
+        self._lock = threading.Lock()
+        self._unfinished = set()
+
+    def _begin(self, fn, deadline):
+        with self._lock:
+            self._unfinished = {f for f in self._unfinished if not f.done()}
+            remaining = deadline - time.monotonic()
+            if self._unfinished or remaining <= 0:
+                raise TimeoutError("placement read stalled or out of time")
+            return self._pool.submit(fn), remaining
+
+    def _track_timeout(self, fut):
+        with self._lock:
+            if not fut.done():
+                self._unfinished.add(fut)
+
+    def run_sync(self, fn, deadline):
+        """Run a blocking read under the caller's monotonic deadline."""
+        fut, remaining = self._begin(fn, deadline)
+        try:
+            return fut.result(timeout=remaining)
+        except FuturesTimeoutError:
+            self._track_timeout(fut)
+            raise TimeoutError("placement read timed out") from None
+
+    async def run_async(self, fn, deadline):
+        """A cancelled await does not stop an already running thread."""
+        fut, remaining = self._begin(fn, deadline)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(fut), remaining)
+        except asyncio.TimeoutError:
+            self._track_timeout(fut)
+            raise
+        except asyncio.CancelledError:
+            self._track_timeout(fut)
+            raise
+
+
+def _count(value, minimum=0):
+    if type(value) is not int or value < minimum:
+        raise ValueError("invalid replica count, rank or load")
+    return value
+
+
+def _get_live_actor_state(worker):
+    """An actor ID survives restarts. Include the process incarnation in the membership fence."""
+    from ray._private.state import actors
+
+    actor_id = worker._actor_id.hex()
+    info = actors(actor_id)
+    if not isinstance(actor_id, str) or not actor_id.strip() or not info or info["State"] != "ALIVE":
+        raise ValueError("worker not alive")
+    return actor_id, _count(info["NumRestarts"]), _count(info["Pid"], 1), _count(info["StartTime"])
+
+
+def _read_worker_placement_info(_self):
+    from verl.plugin.platform import get_platform
+
+    ctx = ray.get_runtime_context()
+    ids = ctx.get_accelerator_ids().get(get_platform().ray_resource_name(), ())
+    return ctx.get_node_id(), tuple(ids), ctx.get_placement_group_id()
+
+
+def _extract_pg_bundle_placements(pool, expected_ws, bundle_indices=None):
+    """Return selected public Ray PG slots and the resource shape common to those slots."""
+    from ray.util.placement_group import placement_group_table
+
+    pgs = getattr(pool, "pgs", None)
+    if pgs is None:
+        return (), ()
+    store = getattr(pool, "store", None)
+    slots, specs = [], []
+    if store is not None and len(store) != len(pgs):
+        raise ValueError("placement group count changed")
+    for group, pg in enumerate(pgs):
+        table = placement_group_table(pg)
+        pid, nodes, bundles = table["placement_group_id"], table["bundles_to_node_id"], table["bundles"]
+        if table["state"] != "CREATED" or not pid or (hasattr(pg, "id") and pg.id.hex() != pid):
+            raise ValueError("placement group unavailable")
+        if len(nodes) != len(bundles) or (store is not None and len(nodes) != store[group]):
+            raise ValueError("bundle count changed")
+        for i in range(len(nodes)):
+            if not isinstance(nodes[i], str) or not nodes[i].strip():
+                raise ValueError("unbound placement group bundle")
+            slots.append(("pg_bundle", nodes[i], pid, i, None))
+            spec = tuple(sorted((k, v) for k, v in bundles[i].items() if not k.startswith("node:")))
+            if not spec or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for _, v in spec):
+                raise ValueError("invalid bundle resources")
+            specs.append(spec)
+    if bundle_indices:
+        indices = tuple(_count(i) for i in bundle_indices)
+    elif hasattr(pool, "start_bundle_index"):
+        # split_resource_pool computes these offsets with numpy.cumsum.
+        start = pool.start_bundle_index
+        if store is None or not isinstance(start, int | np.integer) or isinstance(start, bool) or start < 0:
+            raise ValueError("invalid subpool offset")
+        if pool.subgroup_world_size != expected_ws:
+            raise ValueError("invalid subpool width")
+        indices = range(int(start), int(start) + expected_ws)
+    else:
+        indices = range(len(slots))
+    selected = tuple(slots[i] for i in indices)
+    if len(selected) != expected_ws or len(set(selected)) != expected_ws or len({specs[i] for i in indices}) != 1:
+        raise ValueError("duplicate, missing or incompatible bundles")
+    return selected, specs[indices[0]]
+
+
+def _parse_probed_placements(rows, ws, slots, spec):
+    """Resolve either live worker rows or the workerless RolloutPlacement records."""
+    if not rows:
+        return slots
+    if len(rows) != ws:
+        raise ValueError("placement count mismatch")
+    tokens = []
+    for i, (node, ids, pg) in enumerate(rows):
+        if not isinstance(node, str) or not node.strip() or not isinstance(ids, list | tuple):
+            raise ValueError("malformed worker placement")
+        if slots and (node != slots[i][1] or pg != slots[i][2]):
+            raise ValueError("worker placement conflicts with placement group")
+        if spec and bool(ids) != any(k != "CPU" for k, _ in spec):
+            raise ValueError("accelerator count conflicts with bundle resources")
+        if ids:
+            (accel,) = ids
+            if not isinstance(accel, str) or not accel.strip():
+                raise ValueError("invalid accelerator ID")
+            tokens.append(("accel", node, None, None, accel))
+    if tokens and len(tokens) != ws:
+        raise ValueError("partial worker placement")
+    return tuple(tokens) or slots
+
+
+def _replica_sig(rep):
+    pool = getattr(rep, "resource_pool", None)
+    return (
+        id(rep),
+        rep.replica_rank,
+        rep.world_size,
+        getattr(rep, "healthy", None),
+        tuple(id(w) for w in rep.workers),
+        tuple(tuple(getattr(obj, k, None) or ()) for obj in (rep, pool) for k in ("device_ids", "accelerator_ids")),
+        tuple(id(pg) for pg in getattr(pool, "pgs", None) or ()),
+        tuple(getattr(pool, "store", ()) or ()),
+        getattr(pool, "start_bundle_index", None),
+        getattr(pool, "subgroup_world_size", None),
+        tuple(getattr(rep, "bundle_indices", ())),
+        tuple((p.node_id, tuple(p.accelerator_ids)) for p in getattr(rep, "placements", ())),
+        tuple((address, id(server)) for address, server in rep.get_request_server_endpoints()),
+    )
+
+
+async def _get_live_actor_states_bounded(workers, deadline, executor):
+    return await executor.run_async(lambda: tuple(_get_live_actor_state(w) for w in workers), deadline)
+
+
+async def _query_replica_workers_fresh(workers, deadline, executor):
+    """Fence one concurrent round of placement RPCs across every replica in the pool."""
+    before = await _get_live_actor_states_bounded(workers, deadline, executor)
+    if time.monotonic() >= deadline:
+        raise TimeoutError("worker placement read deadline expired")
+    if len({state[0] for state in before}) != len(workers):
+        raise ValueError("duplicate rollout worker")
+    refs = []
+
+    def _cancel_refs():
+        for ref in refs:
+            with suppress(Exception):
+                ray.cancel(ref, force=False)
+
+    try:
+        for worker in workers:
+            refs.append(worker.__ray_call__.remote(_read_worker_placement_info))
+        rows = await asyncio.wait_for(asyncio.gather(*refs), deadline - time.monotonic())
+    except asyncio.CancelledError:
+        _cancel_refs()
+        raise
+    except Exception:
+        _cancel_refs()
+        raise
+    return rows, before
+
+
+async def _probe_pool_placement(replicas, deadline, executor):
+    workers = tuple(w for rep in replicas for w in rep.workers)
+    rows, states = await _query_replica_workers_fresh(workers, deadline, executor) if workers else ((), ())
+    placements, resources, incarnations, devices = [], [], [], []
+    seen_slots, offset = set(), 0
+    for rep in replicas:
+        rank, ws = _count(rep.replica_rank), _count(rep.world_size, 1)
+        pool = getattr(rep, "resource_pool", None)
+        slots, spec = (), ()
+        if getattr(pool, "pgs", None) is not None:
+            extract = partial(_extract_pg_bundle_placements, pool, ws, getattr(rep, "bundle_indices", None))
+            slots, spec = await executor.run_async(extract, deadline)
+            if seen_slots.intersection(slots):
+                raise ValueError("shared placement group bundle")
+            seen_slots.update(slots)
+            resources.append((rank, spec))
+        probed = [
+            (p.node_id, p.accelerator_ids, slots[i][2] if slots else None)
+            for i, p in enumerate(getattr(rep, "placements", ()))
+        ]
+        tokens = _parse_probed_placements(probed, ws, slots, spec)
+        if rep.workers:
+            if len(rep.workers) != ws:
+                raise ValueError("worker count mismatch")
+            live = _parse_probed_placements(rows[offset : offset + ws], ws, slots, spec)
+            if probed and tokens != live:
+                raise ValueError("cached worker placement changed")
+            incarnations.append((rank, states[offset : offset + ws]))
+            tokens, offset = live, offset + ws
+        if tokens:
+            placements.append((rank, tokens))
+        explicit = {
+            tuple(ids)
+            for obj in (rep, pool)
+            for key in ("device_ids", "accelerator_ids")
+            if (ids := getattr(obj, key, None)) is not None
+        }
+        if explicit:
+            (ids,) = explicit
+            if len(ids) != ws or len({_count(i) for i in ids}) != ws:
+                raise ValueError("invalid explicit device IDs")
+            devices.append((rank, ids))
+    all_tokens = [t for _, group in placements for t in group]
+    if len(set(all_tokens)) != len(all_tokens) or len({t[0] for t in all_tokens}) > 1:
+        raise ValueError("ambiguous rollout placements")
+    if len({spec for _, spec in resources}) > 1 or any(
+        group and len(group) != len(replicas) for group in (placements, resources, devices)
+    ):
+        raise ValueError("inconsistent replica topology")
+    # A worker in an earlier replica may have restarted during a later PG read.
+    if workers and await _get_live_actor_states_bounded(workers, deadline, executor) != states:
+        raise ValueError("worker restarted during placement probe")
+    return dict(
+        replica_placements=tuple(placements),
+        replica_bundle_resources=tuple(resources),
+        replica_actor_incarnations=tuple(incarnations),
+        replica_devices=tuple(devices),
+    )
 
 
 def _as_actor(cls: type["LLMServerManager"]) -> "ray.actor.ActorClass":
@@ -1114,6 +1367,64 @@ class LLMServerManager:
         reaches the replicas the pool holds at that moment.
         """
         return collect_rollout_pool_targets(self._pool(name).replicas)
+
+    async def get_elasticity_metrics(
+        self, name: str = STANDALONE_POOL, timeout_seconds: float | None = None
+    ) -> dict[str, Any]:
+        """Observe membership and load without mutating placement, routing or worker state."""
+        pool = self._pools.get(name)
+        result = dict(pool_name=name, pool_present=pool is not None, placement_invalid=pool is not None)
+        if pool is None:
+            return result
+        budget = 5.0 if timeout_seconds is None else timeout_seconds
+        try:
+            if type(budget) not in (int, float) or not math.isfinite(budget) or budget <= 0:
+                return result
+            deadline = time.monotonic() + budget
+            if not hasattr(self, "_elasticity_blocking_executor"):
+                self._elasticity_blocking_executor = _BoundedBlockingExecutor()
+            replicas = tuple(pool.replicas)
+            signature = tuple(map(_replica_sig, replicas))
+            topology = await _probe_pool_placement(replicas, deadline, self._elasticity_blocking_executor)
+            if self._pools.get(name) is not pool or signature != tuple(map(_replica_sig, pool.replicas)):
+                return result
+            servers = self.global_load_balancer.get_status()["servers"]
+            ranks = tuple(r.replica_rank for r in replicas)
+            if not isinstance(servers, dict) or not ranks or len(set(ranks)) != len(ranks):
+                return result
+            loads, active, health, capacities = [], [], [], []
+            for rep in replicas:
+                rank = rep.replica_rank
+                counts = [_count(servers[a]) for a, _ in rep.get_request_server_endpoints() if a in servers]
+                active.append((rank, bool(counts)))
+                loads.append((rank, sum(counts)))
+                if getattr(rep, "healthy", None) is not None:
+                    if type(rep.healthy) is not bool:
+                        return result
+                    health.append((rank, rep.healthy))
+                if getattr(rep, "max_concurrent_requests", None) is not None:
+                    capacities.append((rank, _count(rep.max_concurrent_requests, 1)))
+            result.update(
+                **topology,
+                observed_at=time.time(),
+                total_replicas=len(replicas),
+                replica_ids=ranks,
+                replica_world_sizes=tuple(r.world_size for r in replicas),
+                replica_capacities=tuple(capacities),
+                replica_health=tuple(health),
+                active_replicas=sum(enabled for _, enabled in active),
+                replica_active=tuple(active),
+                total_inflight_requests=sum(load for _, load in loads),
+                inflight_by_replica=tuple(loads),
+                disaggregation_enabled=bool(
+                    getattr(getattr(pool.rollout_config, "disaggregation", None), "enabled", False)
+                ),
+                server_addresses=tuple(pool.server_addresses),
+                placement_invalid=False,
+            )
+        except Exception:
+            logger.debug("Rollout elasticity observation unavailable", exc_info=True)
+        return result
 
     # ── load-balancing plane: the embedded balancer's surface, exposed as
     # this actor's RPC methods ─────────────────────────────────────────────

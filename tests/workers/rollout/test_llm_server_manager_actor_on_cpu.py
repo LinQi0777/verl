@@ -22,6 +22,8 @@ importable from Ray worker processes.
 """
 
 import asyncio
+import importlib
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
@@ -1154,3 +1156,228 @@ def test_weight_transfer_targets_come_from_the_named_pool(in_process_manager):
     assert targets.wake_server_handles == [] and targets.requires_global_steps is False
     with pytest.raises(ValueError, match="Unknown rollout pool"):
         asyncio.run(manager.get_pool_weight_transfer_targets("no-such-pool"))
+
+
+def _elasticity_replicas(manager, size=1):
+    _record_pool(manager, manager.STANDALONE_POOL, size)
+    replicas = manager._pools[manager.STANDALONE_POOL].replicas
+    for rep in replicas:
+        rep.workers = []
+    return replicas
+
+
+def _pg_table(pg, size=1, resource="CPU"):
+    return dict(
+        placement_group_id=pg,
+        state="CREATED",
+        bundles_to_node_id={i: "node" for i in range(size)},
+        bundles=[{resource: 1}] * size,
+    )
+
+
+def test_get_elasticity_metrics_missing_pool_and_basic_load_snapshot(in_process_manager):
+    manager = in_process_manager
+    assert not asyncio.run(manager.get_elasticity_metrics())["pool_present"]
+    assert not hasattr(manager, "_elasticity_blocking_executor")
+    reps = _elasticity_replicas(manager, 2)
+    reps[0].max_concurrent_requests, reps[1].healthy = 4, False
+    manager.global_load_balancer.remove_servers(["addr-1"])
+    manager.global_load_balancer.acquire_server("request")
+    before = manager.global_load_balancer.get_status()
+    snap = asyncio.run(manager.get_elasticity_metrics())
+    assert not snap["placement_invalid"] and snap["total_replicas"] == 2
+    assert snap["active_replicas"] == snap["total_inflight_requests"] == 1
+    assert snap["replica_active"] == ((0, True), (1, False)) and snap["inflight_by_replica"] == ((0, 1), (1, 0))
+    assert snap["replica_health"] == ((1, False),) and snap["replica_capacities"] == ((0, 4),)
+    assert before == manager.global_load_balancer.get_status() and not reps[0].calls
+
+
+def test_get_elasticity_metrics_invalid_timeout_and_malformed_inflight_fail_closed(in_process_manager, monkeypatch):
+    manager = in_process_manager
+    _elasticity_replicas(manager)
+    for budget in (0, -1, True, "1", float("inf"), float("nan")):
+        assert asyncio.run(manager.get_elasticity_metrics(timeout_seconds=budget))["placement_invalid"]
+    for count in (False, 1.2, -1):
+        monkeypatch.setattr(
+            manager.global_load_balancer, "get_status", Mock(return_value={"servers": {"addr-0": count}})
+        )
+        snap = asyncio.run(manager.get_elasticity_metrics())
+        assert snap["placement_invalid"] and snap.get("total_inflight_requests") is None
+
+
+def test_get_elasticity_metrics_workerless_pr9546_rollout_placements(in_process_manager, monkeypatch):
+    manager = in_process_manager
+    (rep,) = _elasticity_replicas(manager)
+    rep.resource_pool = SimpleNamespace(pgs=["pg"])
+    monkeypatch.setattr(
+        importlib.import_module("ray.util.placement_group"),
+        "placement_group_table",
+        lambda pg: _pg_table(pg, resource="GPU"),
+    )
+    rep.placements = [replica_module.RolloutPlacement("node", ["3"])]
+    snap = asyncio.run(manager.get_elasticity_metrics())
+    assert snap["replica_placements"] == ((0, (("accel", "node", None, None, "3"),)),)
+    assert not snap["replica_actor_incarnations"]
+    for bad in (("other", ["3"]), ("node", []), ("node", ["1", "2"])):
+        rep.placements = [replica_module.RolloutPlacement(*bad)]
+        assert asyncio.run(manager.get_elasticity_metrics())["placement_invalid"]
+
+
+def test_get_elasticity_metrics_subray_pool_slice_and_duplicate_pg_tokens(in_process_manager, monkeypatch):
+    manager = in_process_manager
+    first, second = _elasticity_replicas(manager, 2)
+    monkeypatch.setattr(
+        importlib.import_module("ray.util.placement_group"), "placement_group_table", lambda pg: _pg_table(pg, size=4)
+    )
+    first.resource_pool = SimpleNamespace(pgs=["pg"], store=[4], start_bundle_index=2, subgroup_world_size=1)
+    second.resource_pool = SimpleNamespace(pgs=["pg"], store=[4])
+    second.bundle_indices = [3]
+    snap = asyncio.run(manager.get_elasticity_metrics())
+    assert [slots[0][3] for _, slots in snap["replica_placements"]] == [2, 3]
+    second.bundle_indices = [2]
+    assert asyncio.run(manager.get_elasticity_metrics())["placement_invalid"]
+
+
+class _FakeHandle:
+    def __init__(self, rank):
+        self.rank = rank
+        self._actor_id = SimpleNamespace(hex=lambda: str(rank))
+        self.__ray_call__ = SimpleNamespace(remote=self._placement)
+
+    def _placement(self, fn):
+        assert fn is llm_server._read_worker_placement_info
+        return asyncio.sleep(0, result=("node", (str(self.rank),), None))
+
+
+def _fake_workers(manager, monkeypatch):
+    actors = {}
+    for rep in _elasticity_replicas(manager, 2):
+        rep.workers = [_FakeHandle(rep.replica_rank)]
+        actors[str(rep.replica_rank)] = dict(State="ALIVE", NumRestarts=0, Pid=100 + rep.replica_rank, StartTime=1)
+    monkeypatch.setattr(importlib.import_module("ray._private.state"), "actors", actors.get)
+    return manager._pools[manager.STANDALONE_POOL].replicas, actors
+
+
+def test_get_elasticity_metrics_pool_wide_incarnation_fence_detects_restart(in_process_manager, monkeypatch):
+    manager = in_process_manager
+    (first, second), states = _fake_workers(manager, monkeypatch)
+    assert len(asyncio.run(manager.get_elasticity_metrics())["replica_actor_incarnations"]) == 2
+
+    async def restart_first(fn):
+        await asyncio.sleep(0)
+        states["0"]["NumRestarts"] += 1
+        return await second.workers[0]._placement(fn)
+
+    second.workers[0].__ray_call__.remote = restart_first
+    assert asyncio.run(manager.get_elasticity_metrics())["placement_invalid"]
+    assert states["0"]["NumRestarts"] == 1
+
+
+def test_get_elasticity_metrics_replica_sig_change_mid_scan_invalidates(in_process_manager, monkeypatch):
+    manager = in_process_manager
+    (first, second), _ = _fake_workers(manager, monkeypatch)
+
+    def change_membership(fn):
+        first.replica_rank = 7
+        return second.workers[0]._placement(fn)
+
+    second.workers[0].__ray_call__.remote = change_membership
+    assert asyncio.run(manager.get_elasticity_metrics())["placement_invalid"]
+    assert first.replica_rank == 7
+
+
+async def _exercise_stall_guard(manager, monkeypatch, cancel):
+    (rep,) = _elasticity_replicas(manager)
+    rep.resource_pool = SimpleNamespace(pgs=["pg"])
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def read(pg):
+        calls.append(pg)
+        if len(calls) == 1:
+            started.set()
+            release.wait(3)
+        return _pg_table(pg)
+
+    monkeypatch.setattr(importlib.import_module("ray.util.placement_group"), "placement_group_table", read)
+    try:
+        task = asyncio.create_task(manager.get_elasticity_metrics(timeout_seconds=5 if cancel else 0.1))
+        assert await asyncio.to_thread(started.wait, 1)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert (await task)["placement_invalid"]
+        assert (await manager.get_elasticity_metrics())["placement_invalid"]
+        assert calls == ["pg"]
+    finally:
+        release.set()
+    for _ in range(100):
+        if not (await manager.get_elasticity_metrics())["placement_invalid"]:
+            break
+        await asyncio.sleep(0.01)
+    assert calls == ["pg", "pg"]
+
+
+def test_get_elasticity_metrics_timed_out_blocking_read_guard_and_recovery(in_process_manager, monkeypatch):
+    asyncio.run(_exercise_stall_guard(in_process_manager, monkeypatch, cancel=False))
+
+
+def test_get_elasticity_metrics_cancelled_blocking_read_guard_and_recovery(in_process_manager, monkeypatch):
+    asyncio.run(_exercise_stall_guard(in_process_manager, monkeypatch, cancel=True))
+
+
+def test_get_elasticity_metrics_cancelled_worker_rpcs_cancel_refs(in_process_manager, monkeypatch):
+    reps, _ = _fake_workers(in_process_manager, monkeypatch)
+
+    async def scenario(cancel):
+        refs, started, cancelled = [], asyncio.Event(), []
+
+        def remote(fn):
+            refs.append(asyncio.get_running_loop().create_future())
+            if len(refs) == 2:
+                started.set()
+            return refs[-1]
+
+        for rep in reps:
+            rep.workers[0].__ray_call__.remote = remote
+        monkeypatch.setattr(ray, "cancel", lambda ref, force: (cancelled.append((ref, force)), ref.cancel()))
+        task = asyncio.create_task(in_process_manager.get_elasticity_metrics())
+        await asyncio.wait_for(started.wait(), 1)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            refs[1].set_exception(RuntimeError("RPC failed"))
+            assert (await task)["placement_invalid"]
+        assert cancelled == [(ref, False) for ref in refs]
+
+    asyncio.run(scenario(True))
+    asyncio.run(scenario(False))
+
+
+def test_get_elasticity_metrics_live_ray_actor_incarnation_and_placement(in_process_manager):
+    ray.init(ignore_reinit_error=True)
+
+    @ray.remote(num_cpus=0)
+    class _Worker:
+        def ready(self):
+            return True
+
+    pg = ray.util.placement_group([{"CPU": 1}])
+    try:
+        ray.get(pg.ready(), timeout=30)
+        strategy = ray.util.scheduling_strategies.PlacementGroupSchedulingStrategy(pg, placement_group_bundle_index=0)
+        worker = _Worker.options(scheduling_strategy=strategy).remote()
+        assert ray.get(worker.ready.remote(), timeout=30)
+        (rep,) = _elasticity_replicas(in_process_manager)
+        rep.resource_pool, rep.workers = SimpleNamespace(pgs=[pg], store=[1]), [worker]
+        snap = asyncio.run(in_process_manager.get_elasticity_metrics(timeout_seconds=30))
+        assert not snap["placement_invalid"]
+        assert snap["replica_placements"][0][1][0][2:4] == (pg.id.hex(), 0)
+        actor, restarts, pid, start = snap["replica_actor_incarnations"][0][1][0]
+        assert actor == worker._actor_id.hex() and restarts == 0 and pid > 0 and start > 0
+    finally:
+        ray.util.remove_placement_group(pg)
