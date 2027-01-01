@@ -202,3 +202,198 @@ def test_select_donor_devices_picks_whole_replica_least_inflight():
     assert el.select_donor_devices(snap, cfg, "expand_train") == ((4, 5), (1,))
     assert el.select_donor_devices(snap, replace(cfg, protected_devices=[4]), "expand_train") == ((6, 7), (2,))
     assert el.select_donor_devices(_snapshot(train=2), cfg, "shrink_train") == ((2, 3), (1,))
+
+
+_SHADOW = ElasticityConfig(mode="shadow", min_rollout_replicas=4)
+
+
+def _prior(snap, bn="train"):
+    previous = _change(snap, trainer={"global_step": snap.trainer.global_step - 1})
+    return el.ElasticityHistory().record_snapshot(previous, bottleneck=bn)
+
+
+def _shrink():
+    return _change(
+        _snapshot(train=2),
+        dataloader={"sampleable_groups": 0, "completed_groups_in_window": 2, "window_duration_seconds": 120},
+        trainer={"sample_wait_seconds": 20, "update_duration_seconds": 32},
+    )
+
+
+@pytest.mark.parametrize(("active", "total", "flags", "allowed"), _ACTIVITY)
+def test_policy_and_freshness_require_consistent_activity(active, total, flags, allowed):
+    s = _snapshot()
+    plan = el.decide(s, _prior(s), _SHADOW).plan
+    ro = dict(active_replicas=active, total_replicas=total, replica_active=tuple(enumerate(flags)))
+    current = _change(s, rollout=ro)
+    decision = el.decide(current, _prior(s), _SHADOW)
+    assert decision.telemetry_valid is allowed and bool(decision.plan) is allowed
+    assert el.validate_plan_freshness(plan, current, _SHADOW, now=1000).valid is allowed
+
+
+def test_freshness_rejects_partial_and_rebuilt_donor_restart():
+    s, restarted = _worker_snapshot(), _worker_snapshot(1)
+    plan = el.decide(s, _prior(s), _SHADOW).plan
+    assert plan.donor_replica_ids == (0, 1)
+    assert el.validate_plan_freshness(plan, s, _SHADOW, now=1000).valid
+    partial = replace(s, rollout=restarted.rollout)
+    for current, reason in [(partial, "invalid_device_mapping"), (restarted, "membership_changed")]:
+        assert el.validate_plan_freshness(plan, current, _SHADOW, now=1000) == el.PlanValidationResult(
+            False, "cancel", (reason,)
+        )
+
+
+def test_decide_mode_off_and_lifecycle_busy_keep_allocation():
+    s = _snapshot()
+    assert el.decide(s, _prior(s), ElasticityConfig()).reason == "elasticity_disabled"
+    for key in ("validation_in_progress", "checkpoint_in_progress", "recovery_in_progress"):
+        d = el.decide(_change(s, trainer={key: True}), _prior(s), _SHADOW)
+        assert d.reason == "lifecycle_busy" and not d.telemetry_valid and d.plan is None
+
+
+@pytest.mark.parametrize("stamp", [969.0, 1000.1, float("nan"), float("inf")])
+def test_decide_stale_or_future_skew_observation_fails_closed(stamp):
+    s = _change(_snapshot(), rollout={"observed_at": stamp})
+    d = el.decide(s, _prior(s), _SHADOW, now=1000.0)
+    assert d.is_stale and not d.telemetry_valid and d.action == "keep"
+
+
+@pytest.mark.parametrize(
+    ("source", "key", "value"),
+    [
+        ("dataloader", "sampleable_groups", None),
+        ("rollout", "active_replicas", True),
+        ("rollout", "total_inflight_requests", -1),
+        ("trainer", "sample_wait_seconds", float("inf")),
+        ("trainer", "update_duration_seconds", 0),
+        ("trainer", "optimizer_update", None),
+    ],
+)
+def test_decide_missing_or_invalid_critical_metric_refuses_resize(source, key, value):
+    s = _change(_snapshot(), **{source: {key: value}})
+    d = el.decide(s, _prior(s), _SHADOW)
+    assert f"{source}.{key}" in d.missing_critical_metrics and not d.telemetry_valid and not d.plan
+
+
+def test_decide_missing_optional_metrics_falls_back_to_core():
+    s = _snapshot()
+    d = el.decide(s, _prior(s), _SHADOW)
+    assert d.plan and not d.used_optional_metrics and "multiturn.tool_wait_ratio" in d.missing_optional_metrics
+    assert d.tool_wait_discount_factor == 1
+
+
+def test_estimate_rates_delta_cursor_weighting_and_negative_delta_not_measured():
+    s = _change(_snapshot(), dataloader={"completed_groups_in_window": None, "consumed_groups_total": 10})
+    h = el.ElasticityHistory().record_snapshot(s, bottleneck="none")
+    nxt = _change(
+        s, trainer={"optimizer_update": 12}, dataloader={"sampleable_groups": 20, "consumed_groups_total": 18}
+    )
+    train, supply, sync, measured = el.estimate_current_rates(nxt, h)
+    assert measured and supply == pytest.approx((2 * train + sync) * 4 / 12)
+    reset = _change(nxt, dataloader={"consumed_groups_total": 9})
+    assert not el.estimate_current_rates(reset, h)[3]
+    assert not el.estimate_current_rates(replace(nxt, allocation_generation=2), h)[3]
+
+
+def test_tool_wait_discount_and_zero_execution_slots_block_shrink():
+    s = _shrink()
+    for fields in [
+        {"tool_wait_ratio": 0.9},
+        {"tool_wait_seconds": 9, "total_turn_seconds": 10},
+        {"available_execution_slots": 0},
+    ]:
+        blocked = _change(s, multiturn=fields)
+        d = el.decide(blocked, _prior(s, "rollout"), _SHADOW)
+        assert d.bottleneck == "tool_bound" and d.action == "keep" and d.tool_wait_discount_factor <= 0.11
+
+
+def test_rfc_9268_eight_device_expand_shrink_and_replay_determinism():
+    s = _change(_snapshot(), trainer={"prepared_overlap_seconds": 10})
+    for snap, bn, action, target in [
+        (s, "train", "expand_train", (2, 4)),
+        (_shrink(), "rollout", "shrink_train", (1, 6)),
+    ]:
+        h = _prior(snap, bn)
+        d = el.decide(snap, h, _SHADOW)
+        assert d == el.decide(snap, h, _SHADOW)
+        assert d.plan and d.plan.direction == action and d.plan.is_trial
+        assert (d.plan.target_train_replicas, d.plan.target_rollout_replicas) == target
+        assert d.selected_candidate.worst_case_loss_seconds <= d.selected_candidate.trial_budget_seconds
+    # Replay a single prior four-device update. The cold-start scaling prior is tested separately.
+    measured = _change(_snapshot(train=2), trainer={"update_duration_seconds": 32.465})
+    prior = el.ElasticityHistory().record_snapshot(measured, bottleneck="none")
+    prior = prior.record_snapshot(_change(s, trainer={"global_step": 4}), bottleneck="train")
+    c = el.decide(s, prior, _SHADOW).selected_candidate
+    fc = c.switch_next_estimates[0]
+    assert fc.current_seconds == pytest.approx(520.8)
+    assert fc.proposed_seconds == pytest.approx(298.5, abs=0.1)
+    assert c.trial_budget_seconds == pytest.approx(188.9, abs=0.1)
+    strict = el.PolicyThresholds(trial_budget_seconds=0, low_gain_overhead_factor=2)
+    assert not el.decide(s, _prior(s), _SHADOW, thresholds=strict).plan
+
+
+@pytest.mark.parametrize("overlap", [0.0, 4.0, 15.0])
+def test_immediate_vs_deferred_forecast_duration_independent_check(overlap):
+    s = _change(_snapshot(), trainer={"prepared_overlap_seconds": overlap})
+    c = el.decide(s, _prior(s), _SHADOW).selected_candidate
+    immediate, deferred = c.switch_next_estimates[0], c.defer_one_cycle_estimates[0]
+    post = 62.6 / (2 * 0.96)
+    assert immediate.proposed_seconds == pytest.approx(max(0, 10 - overlap) + 18.8 + 8 * post + 4 * 5)
+    assert deferred.proposed_seconds == pytest.approx(2 * 62.6 + 5 + 18.8 + 6 * post + 3 * 5)
+    assert immediate.overlap_credit_seconds == min(10, overlap) and deferred.overlap_credit_seconds == 10
+
+
+def test_one_update_horizon_early_clear_zero_reverse_cost():
+    s = _change(_snapshot(), trainer={"remaining_updates": 1})
+    d = el.decide(s, _prior(s), _SHADOW)
+    assert d.action == "keep" and not d.candidates[0].defer_one_cycle_estimates
+    assert d.candidates[0].switch_next_estimates[2].switch_back_cost_seconds == 0
+
+
+def test_same_step_history_reuse_requires_matching_alloc_membership_and_bottleneck():
+    s = _snapshot()
+    h = _prior(s).record_snapshot(s, bottleneck="train")
+    assert el.decide(s, h, _SHADOW).plan
+    for mismatch in [
+        {"last_allocation_key": (9, 1, 6)},
+        {"last_membership_identity": ()},
+        {"sustained_bottleneck": "rollout"},
+    ]:
+        d = el.decide(s, replace(h, **mismatch), _SHADOW)
+        assert d.plan is None and d.reason == "rejected_insufficient_pressure"
+
+
+def test_rejected_telemetry_resets_pressure_and_blocks_cold_trial():
+    s = _snapshot()
+    h = _prior(s)
+    assert not el.decide(s, h, _SHADOW, now=1040).telemetry_valid
+    assert not el.decide(s, h.reset_pressure(), _SHADOW).plan
+    assert not el.decide(_change(s, topology={"placement_invalid": True}), h, _SHADOW).telemetry_valid
+    assert not el.decide(_change(s, rollout={"inflight_by_replica": ((0, 12),)}), h, _SHADOW).telemetry_valid
+
+
+@pytest.mark.parametrize(
+    ("update", "version", "expected"),
+    [(10, 5, "defer"), (11, 7, "cancel"), (12, 5, "cancel"), (12, 6, "commit"), (13, 6, "cancel")],
+)
+def test_validate_plan_freshness_commit_defer_and_cancel_matrix(update, version, expected):
+    s = _snapshot()
+    plan = el.decide(s, _prior(s), _SHADOW, thresholds=el.PolicyThresholds(default_drain_seconds=65)).plan
+    assert plan and plan.defer_cycles == 1 and plan.earliest_commit_update == 12
+    current = replace(_change(s, trainer={"optimizer_update": update}), weight_version=version)
+    result = el.validate_plan_freshness(plan, current, _SHADOW, now=1000)
+    assert result.action == expected and result.valid == (expected == "commit")
+
+
+def test_validate_plan_freshness_rejects_changed_donor_or_membership_identity():
+    s = _snapshot()
+    plan = el.decide(s, _prior(s), _SHADOW).plan
+    assert el.validate_plan_freshness(plan, s, _SHADOW, now=1040).action == "defer"
+    assert el.validate_plan_freshness(plan, s, _SHADOW, now=1000).valid
+    assert not el.validate_plan_freshness(replace(plan, donor_replica_ids=(3, 4)), s, _SHADOW, now=1000).valid
+    actor = el.ActorIncarnation("x", 1, 22, 1001)
+    changed = _change(
+        s, topology={"devices": (replace(s.topology.devices[0], incarnation=actor), *s.topology.devices[1:])}
+    )
+    for current in [changed, replace(s, allocation_generation=3), _change(s, topology={"force_group_size": 3})]:
+        assert el.validate_plan_freshness(plan, current, _SHADOW, now=1000).action == "cancel"

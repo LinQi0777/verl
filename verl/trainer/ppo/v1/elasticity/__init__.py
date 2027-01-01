@@ -20,6 +20,15 @@ from .constraints import (
     validate_device_map,
     validate_elasticity_config,
 )
+from .policy import (
+    PolicyThresholds,
+    compute_tool_wait_discount,
+    decide,
+    detect_bottleneck,
+    enumerate_candidate_allocations,
+    estimate_current_rates,
+    validate_plan_freshness,
+)
 from .types import (
     ActorIncarnation,
     AllocationObservation,
@@ -60,6 +69,7 @@ __all__ = [
     "MultiTurnMetrics",
     "PlacementToken",
     "PlanValidationResult",
+    "PolicyThresholds",
     "RolloutPoolMetrics",
     "ScenarioEstimate",
     "TrainerMetrics",
@@ -68,8 +78,14 @@ __all__ = [
     "check_surviving_rollout_capacity",
     "check_target_batch_constraints",
     "collect_missing_optional_metrics",
+    "compute_tool_wait_discount",
+    "decide",
     "derive_ray_device_namespace_and_ids",
+    "detect_bottleneck",
+    "enumerate_candidate_allocations",
+    "estimate_current_rates",
     "select_donor_devices",
     "validate_device_map",
     "validate_elasticity_config",
+    "validate_plan_freshness",
 ]
