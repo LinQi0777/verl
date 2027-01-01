@@ -33,6 +33,7 @@ import os
 import time
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -77,6 +78,19 @@ FILTER_GROUPS_REWARD_METRIC = "reward"
 # --------------------------------------------------------------------------- #
 
 
+def _is_elasticity_tracking_enabled(config: Any) -> bool:
+    """Only separate_async needs queue counters for elasticity decisions."""
+
+    def read(obj, key, default=None):
+        return obj.get(key, default) if isinstance(obj, Mapping) else getattr(obj, key, default)
+
+    v1 = read(read(config, "trainer"), "v1")
+    if read(v1, "trainer_mode") != "separate_async":
+        return False
+    elasticity = read(read(v1, "separate_async"), "elasticity")
+    return read(elasticity, "mode", "off") != "off"
+
+
 def _accumulate_eviction_metrics(acc: dict, new: dict) -> None:
     """Merge one poll iteration's eviction metrics into ``acc`` in place."""
     stale_key = next((k for k in new if k.endswith("/off_policy/evicted_samples")), None)
@@ -113,6 +127,7 @@ class StreamingDataloader:
 
     # Whether train prompt fields are stored under their prompt keys (enabled by async for checkpoint recovery).
     _persist_prompt_fields = False
+    _elasticity_tracking_enabled = False
     _dispatch_order: dict[str, dict[str, int]] | None = None
     _dispatch_step: int | None = None
     input_exhausted: bool = False
@@ -567,6 +582,8 @@ class StreamingDataloader:
             status_keys.clear()
 
         data = tq.kv_list()
+        if self._elasticity_tracking_enabled:
+            self._last_poll_time = time.time()
         if data is None:
             return
 
@@ -775,6 +792,9 @@ class StreamingDataloader:
 
             keys.sort(key=trajectory_order)
         tags = [partition_snapshot[key] for key in keys]
+        if self._elasticity_tracking_enabled:
+            consumed = self._consumed_groups_total
+            consumed[partition_id] = consumed.get(partition_id, 0) + len(selected)
         return KVBatchMeta(partition_id=partition_id, keys=keys, tags=tags)
 
 
@@ -808,7 +828,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
     _persist_prompt_fields = True
     _coordinator_exit_delay_s: float = 0.05
 
-    def _init_replay_state(self, **kwargs) -> None:
+    def _init_replay_state(self, *, enable_elasticity_metrics: bool | None = None, **kwargs) -> None:
         super()._init_replay_state(**kwargs)
         # Validation may start the coordinator before load_checkpoint establishes train state.
         self._train_state_ready = False
@@ -819,6 +839,12 @@ class StreamingDataloaderAsync(StreamingDataloader):
         self._coordinator_task: asyncio.Task | None = None
         self._coordinator_error: BaseException | None = None
         self._coordinator_exit_handle: asyncio.TimerHandle | None = None
+        if enable_elasticity_metrics is None:
+            enable_elasticity_metrics = _is_elasticity_tracking_enabled(getattr(self, "config", None))
+        if enable_elasticity_metrics:
+            self._elasticity_tracking_enabled = True
+            self._last_poll_time: float | None = None
+            self._consumed_groups_total: dict[str, int] = {}
 
     def _init_refill_policy(self) -> None:
         if self.max_off_policy_strategy == "wait" and self.max_off_policy_threshold == 1:
@@ -936,6 +962,9 @@ class StreamingDataloaderAsync(StreamingDataloader):
             self._dapo_classification_cache.clear()
         if hasattr(self, "_pending_metrics"):
             self._pending_metrics.clear()
+        if self._elasticity_tracking_enabled:
+            self._last_poll_time = None
+            self._consumed_groups_total.clear()
 
         skip = SkipManager.skip_instances.get("rollout_tq")
         replay_cached_prefix = False
@@ -1225,6 +1254,56 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 )
             total += default_rollout_n - completed
         return total
+
+    def get_elasticity_metrics(
+        self, partition_id: str = "train", consumption_version: int | None = None
+    ) -> dict[str, Any]:
+        """Read the last poll without refreshing TQ, inserting partitions or advancing the sampler.
+
+        At step end the next batch consumes a newer version than the one that just trained.
+        Apply the drop threshold to that version and use only cached DAPO classifications.
+        """
+        version = self.global_steps if consumption_version is None else consumption_version
+        pending = self.pending_keys.get(partition_id) or set()
+        running = self.running_keys.get(partition_id) or set()
+        finished = self.finished_keys.get(partition_id, ())
+        failed = self.failure_keys.get(partition_id, ())
+        sampleable = set(finished)
+        if partition_id != "val":
+            cache = self._dapo_classification_cache.get(partition_id, {})
+            sampleable.difference_update(uid for uid, reward in cache.items() if reward is not None)
+            if self.max_off_policy_strategy == "drop" and self.max_off_policy_threshold is not None:
+                steps = self.prompt_global_steps.get(partition_id, {})
+                sampleable = {
+                    uid
+                    for uid in sampleable
+                    if (step := steps.get(uid)) is not None and version - step + 1 <= self.max_off_policy_threshold
+                }
+
+        terminal = set(self.finished_session_keys.get(partition_id, ()))
+        terminal.update(self.failure_session_keys.get(partition_id, ()))
+        completed = Counter(tq_schema.uid_of(key) for key in terminal)
+        unfinished = 0
+        for uid in pending | running:
+            remaining = self.default_rollout_n - completed.get(uid, 0)
+            if remaining < 0:
+                unfinished = None
+                break
+            unfinished += remaining
+
+        return {
+            "observed_at": getattr(self, "_last_poll_time", None),
+            "consumption_version": version,
+            "sampleable_groups": len(sampleable),
+            "outstanding_groups": len(pending) + len(running) + len(finished) + len(failed),
+            "unfinished_sessions": unfinished,
+            "consumed_groups_total": self._consumed_groups_total.get(partition_id, 0)
+            if self._elasticity_tracking_enabled
+            else None,
+            "watermark_sessions": self.watermark_sessions,
+            "max_outstanding_groups": self.max_outstanding_groups,
+            "input_exhausted": self.input_exhausted,
+        }
 
     # ------------------------------------------------------------------ #
     # In-flight checkpoint recovery

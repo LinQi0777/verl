@@ -13,13 +13,19 @@
 # limitations under the License.
 
 from dataclasses import replace
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import ray
 from hydra import compose, initialize_config_module
 from hydra.utils import instantiate
+from omegaconf import OmegaConf
 
 from verl.trainer.config import ElasticityConfig
 from verl.trainer.ppo.v1 import elasticity as el
+from verl.workers.rollout import llm_server as probe
 
 
 def _snapshot(train=1, width=1):
@@ -397,3 +403,197 @@ def test_validate_plan_freshness_rejects_changed_donor_or_membership_identity():
     )
     for current in [changed, replace(s, allocation_generation=3), _change(s, topology={"force_group_size": 3})]:
         assert el.validate_plan_freshness(plan, current, _SHADOW, now=1000).action == "cancel"
+
+
+def _observed_trainer(width=2, shard=2):
+    config = OmegaConf.create(
+        {
+            "data": {"train_batch_size": 8},
+            "trainer": {"nnodes": 1, "n_gpus_per_node": width, "v1": {}},
+            "actor_rollout_ref": {
+                "actor": {
+                    "ppo_mini_batch_size": 4,
+                    "use_dynamic_bsz": True,
+                    "strategy": "fsdp2",
+                    "fsdp_config": {"fsdp_size": shard},
+                },
+                "rollout": {"nnodes": 1, "n_gpus_per_node": 6, "n": 8},
+            },
+        }
+    )
+    return SimpleNamespace(
+        config=config,
+        parameter_sync_step=2,
+        global_steps=5,
+        total_training_steps=20,
+        timing_raw={"update_actor": 125.2, "gen": 0.0, "update_weights": 5.0},
+        _elasticity_generation=1,
+        hybrid_rollout_config=SimpleNamespace(enable_switch=False),
+        _batch_row_constraints=lambda *args: (None, 1),
+        resource_pool_manager=SimpleNamespace(resource_pool_dict={}),
+        actor_rollout_wg=SimpleNamespace(workers=[]),
+    )
+
+
+def _int_rollout(start=2):
+    return replace(_snapshot().rollout, replica_devices=tuple((r, (r + start,)) for r in range(6)))
+
+
+def test_observer_timestamps_after_reads_and_collects_missing_optional():
+    events = []
+
+    def read(*args, **kwargs):
+        events.append("loader")
+        assert kwargs["consumption_version"] == 6
+        return {"observed_at": 998, "sampleable_groups": 1, "consumption_version": 6}
+
+    def pool(name, timeout_seconds):
+        events.append("pool")
+        assert name == "standalone" and timeout_seconds == 3
+        return {"pool_present": True, **vars(_int_rollout())}
+
+    loader = el.StreamingDataloaderObserverAdapter(
+        SimpleNamespace(get_elasticity_metrics=read), consumption_version_getter=lambda: 6
+    )
+    rollout = el.LLMServerManagerObserverAdapter(SimpleNamespace(get_elasticity_metrics=pool), timeout_seconds=3)
+    trainer = el.SeparateAsyncTrainerObserverAdapter(_observed_trainer(), clock=lambda: 999)
+
+    def clock():
+        events.append("clock")
+        return 1000
+
+    s = el.ElasticityObserver(loader, rollout, trainer, clock=clock).observe()
+    assert events == ["loader", "pool", "clock"] and s.observed_at == 1000
+    assert s.trainer.update_duration_seconds == 62.6 and s.trainer.optimizer_update == 10 and s.weight_version == 5
+    assert "multiturn.tool_wait_ratio" in s.missing_optional_metrics and el.validate_device_map(s)
+
+
+def test_observer_adapter_timeout_cancels_and_prevents_rpc_stacking(monkeypatch):
+    ref = object()
+    remote = Mock(return_value=ref)
+    handle = SimpleNamespace(get_elasticity_metrics=SimpleNamespace(remote=remote))
+    get = Mock(side_effect=[ray.exceptions.GetTimeoutError("timeout"), {"sampleable_groups": 4, "observed_at": 1000}])
+    wait = Mock(side_effect=[([], [ref]), ([ref], [])])
+    cancel = Mock()
+    for name, fn in (("get", get), ("wait", wait), ("cancel", cancel)):
+        monkeypatch.setattr(ray, name, fn)
+    adapter = el.StreamingDataloaderObserverAdapter(handle, timeout_seconds=0.2)
+    assert adapter.read_dataloader_metrics().sampleable_groups is None
+    cancel.assert_called_once_with(ref, force=False)
+    assert adapter.read_dataloader_metrics().sampleable_groups is None
+    remote.assert_called_once()
+    wait.assert_called_once_with([ref], timeout=0)
+    assert adapter.read_dataloader_metrics().sampleable_groups == 4 and remote.call_count == 2
+
+
+@pytest.mark.parametrize("exc", [TypeError("internal"), ray.exceptions.RayError("unavailable")])
+def test_observer_adapter_contains_ray_error_and_skips_blind_typeerror_retry(exc):
+    fn = Mock(side_effect=exc)
+    handle = SimpleNamespace(get_elasticity_metrics=SimpleNamespace(remote=fn))
+    assert el.LLMServerManagerObserverAdapter(handle).read_rollout_metrics() == el.RolloutPoolMetrics()
+    fn.assert_called_once_with("standalone", timeout_seconds=5.0)
+
+
+def test_rollout_adapter_non_pd_fallback_and_pd_no_fallback():
+    targets = SimpleNamespace(replica_world_sizes=[2, 2])
+    method = Mock(return_value=targets)
+    handle = SimpleNamespace(get_pool_weight_transfer_targets=lambda name: method(name))
+    for pd in (True, None, False):
+        ro = el.LLMServerManagerObserverAdapter(handle, disaggregation_enabled=pd).read_rollout_metrics()
+        assert ro.total_replicas == (2 if pd is False else None)
+        assert ro.active_replicas is None
+    method.assert_called_once_with("standalone")
+
+
+def _pg_fixture(monkeypatch, t, spec=(("CPU", 1),)):
+    t.resource_pool_manager.resource_pool_dict["global_pool"] = SimpleNamespace(pgs=[object()])
+
+    def extract(pool, width):
+        return tuple(("pg_bundle", "node", "train", i, None) for i in range(width)), spec
+
+    monkeypatch.setattr(probe, "_extract_pg_bundle_placements", extract)
+    tokens = tuple((r, (el.PlacementToken("pg_bundle", "node", "rollout", r),)) for r in range(6))
+    return replace(_snapshot().rollout, replica_placements=tokens)
+
+
+@pytest.mark.parametrize(
+    ("train", "rollout", "allowed"),
+    [
+        ({"CPU": 3, "GPU": 1}, {"CPU": 2, "GPU": 1}, True),
+        ({"CPU": 3, "GPU": 1}, {"CPU": 2, "GPU": 2}, False),
+        ({"CPU": 3, "GPU": 1}, {"CPU": 2, "NPU": 1}, False),
+        ({"CPU": 3, "GPU": 1}, {"CPU": 3}, False),
+        ({"CPU": 3}, {"CPU": 2, "GPU": 1}, False),
+        ({"CPU": 3}, {"CPU": 2}, False),
+        ({"CPU": 3}, {"CPU": 3}, True),
+    ],
+)
+def test_trainer_adapter_compares_resources_across_roles(monkeypatch, train, rollout, allowed):
+    t = _observed_trainer()
+    ro = _pg_fixture(monkeypatch, t, tuple(train.items()))
+    specs = tuple((r, tuple(rollout.items())) for r in ro.replica_ids)
+    adapter = el.SeparateAsyncTrainerObserverAdapter(t)
+    topo = adapter.read_topology(replace(ro, replica_bundle_resources=specs))
+    assert (not topo.placement_invalid) is allowed
+    if allowed:
+        mixed = ((0, tuple(dict(rollout, CPU=4).items())), *specs[1:])
+        assert adapter.read_topology(replace(ro, replica_bundle_resources=mixed)).placement_invalid
+
+
+def test_trainer_adapter_preserves_multi_shard_group_hsdp_allocations(monkeypatch):
+    t = _observed_trainer(8, 4)
+    t._elasticity_force_group_size = 2
+    t.config.actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size = 2
+    ro = _pg_fixture(monkeypatch, t)
+    topo = el.SeparateAsyncTrainerObserverAdapter(t).read_topology(ro)
+    assert (topo.train_replicas, topo.shard_group_size, topo.total_devices) == (2, 4, 14)
+    assert [d.replica_id for d in topo.devices if d.owner == "train"] == [0] * 4 + [1] * 4
+    assert topo.force_group_size == topo.ulysses_sp_size == 2
+    assert el.validate_device_map(replace(_snapshot(), topology=topo, rollout=ro))
+
+
+def test_trainer_adapter_rejects_conflicting_ray_evidence_with_int_rollout_map(monkeypatch):
+    t = _observed_trainer()
+    t.actor_rollout_wg.device_ids = (0, 1)
+    adapter = el.SeparateAsyncTrainerObserverAdapter(t)
+    assert not adapter.read_topology(_int_rollout()).placement_invalid
+    _pg_fixture(monkeypatch, t)
+    assert adapter.read_topology(_int_rollout()).placement_invalid
+
+
+def test_trainer_adapter_shared_deadline_and_blocking_read_stall_guard(monkeypatch):
+    t = _observed_trainer()
+    ro = _pg_fixture(monkeypatch, t)
+    adapter = el.SeparateAsyncTrainerObserverAdapter(t, timeout_seconds=0.25)
+    executor = adapter._blocking_exec()
+    bounded = Mock(wraps=executor.run_sync)
+    monkeypatch.setattr(executor, "run_sync", bounded)
+    monkeypatch.setattr(ray, "get", lambda refs, timeout: refs)
+
+    def read(fn):
+        return ("node", (), "train")
+
+    workers = [SimpleNamespace(rank=r, __ray_call__=SimpleNamespace(remote=read)) for r in range(2)]
+    t.actor_rollout_wg.workers = workers
+    monkeypatch.setattr(probe, "_get_live_actor_state", lambda w: (str(w.rank), 0, 42, 5))
+    topo = adapter.read_topology(ro)
+    assert not topo.placement_invalid and topo.devices[1].incarnation.actor_id == "1"
+    assert bounded.call_count == 3 and len({c.args[1] for c in bounded.call_args_list}) == 1
+    release = Event()
+    stall = Mock(side_effect=lambda w: release.wait(2))
+    monkeypatch.setattr(probe, "_get_live_actor_state", stall)
+    try:
+        assert adapter.read_topology(ro).placement_invalid
+        assert adapter.read_topology(ro).placement_invalid
+        stall.assert_called_once()
+    finally:
+        release.set()
+
+
+def test_trainer_adapter_reads_pr9047_idle_ratio_and_extra_pool_rejection():
+    t = _observed_trainer()
+    t._pending_sync_metrics = {"separate_async/trainer/idle_ratio": 0.2, "separate_async/rollouter/idle_ratio": 0.7}
+    adapter = el.SeparateAsyncTrainerObserverAdapter(t)
+    assert adapter.read_trainer_metrics().trainer_idle_ratio == 0.2 and adapter.read_rollouter_idle_ratio() == 0.7
+    t.resource_pool_manager.resource_pool_dict["reward_pool"] = object()
+    assert adapter.read_topology(_int_rollout()).placement_invalid

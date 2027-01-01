@@ -954,3 +954,84 @@ def test_reissue_rejects_completed_sessions_exceeding_rollout_n(monkeypatch):
 
     with pytest.raises(ValueError, match="exceeding actor_rollout_ref.rollout.n=2"):
         actor._reissue_inflight_prompts()
+
+
+def _elasticity_loader(mode="shadow", trainer_mode="separate_async"):
+    actor = _async_stub()
+    actor.config = _sampler_config(trainer_mode)
+    actor.config.trainer.v1.separate_async = {"elasticity": {"mode": mode}}
+    actor._init_replay_state(
+        max_off_policy_threshold=2, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    actor.global_steps, actor.default_rollout_n = 5, 4
+    actor.watermark_sessions, actor.max_outstanding_groups = 32, 16
+    return actor
+
+
+def test_elasticity_disabled_loader_allocates_zero_state_and_skips_clock(monkeypatch):
+    loaders = [_elasticity_loader("off"), _elasticity_loader(trainer_mode="colocate_async")]
+    monkeypatch.setattr(streaming_module, "time", SimpleNamespace(time=lambda: pytest.fail("unexpected clock read")))
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda: {})
+    monkeypatch.setattr(streaming_module.tq, "kv_clear", lambda **kwargs: None)
+    for actor in loaders:
+        actor._sync_metadata_from_transfer_queue()
+        actor._materialize_batch("train", ["a"], {"a_0_0": {}})
+        assert not actor._elasticity_tracking_enabled
+        assert not {"_elasticity_tracking_enabled", "_last_poll_time", "_consumed_groups_total"} & vars(actor).keys()
+
+
+def test_get_elasticity_metrics_zero_mutation_on_defaultdict_maps(monkeypatch):
+    actor = _elasticity_loader()
+    monkeypatch.setattr(streaming_module, "tq", None)
+    actor.pending_keys["train"].add("p")
+    actor.running_keys["train"].add("q")
+    actor.finished_session_keys["train"].update({"p_0", "q_0"})
+    actor.failure_session_keys["train"].add("q_1")
+    maps = [m for m in vars(actor).values() if isinstance(m, defaultdict)]
+    before = [dict(m) for m in maps]
+    assert actor.get_elasticity_metrics("absent")["outstanding_groups"] == 0
+    snapshot = actor.get_elasticity_metrics()
+    assert snapshot["unfinished_sessions"] == 5 and snapshot["outstanding_groups"] == 2
+    assert maps == before and actor._consumed_groups_total == {}
+
+
+def test_get_elasticity_metrics_stale_drop_uses_consumption_version_boundary():
+    actor = _elasticity_loader()
+    actor.finished_keys["train"].update({"old", "fresh", "filtered"})
+    actor.prompt_global_steps["train"].update(old=4, fresh=5, filtered=5)
+    actor._dapo_classification_cache["train"]["filtered"] = 0.0
+    assert actor.get_elasticity_metrics()["sampleable_groups"] == 2
+    upcoming = actor.get_elasticity_metrics(consumption_version=6)
+    assert upcoming["sampleable_groups"] == 1 and upcoming["consumption_version"] == 6
+    assert actor.global_steps == 5 and len(actor.finished_keys["train"]) == 3
+    actor.max_off_policy_strategy = "wait"
+    assert actor.get_elasticity_metrics(consumption_version=6)["sampleable_groups"] == 2
+
+
+def test_get_elasticity_metrics_tracks_consumed_groups_and_resets_on_replay(monkeypatch):
+    actor = _elasticity_loader()
+    monkeypatch.setattr(streaming_module, "time", SimpleNamespace(time=lambda: 42.0))
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda: {})
+    monkeypatch.setattr(streaming_module.tq, "kv_clear", lambda **kwargs: None)
+    actor._sync_metadata_from_transfer_queue()
+    actor._materialize_batch("train", ["a"], {"a_0_0": {}, "a_1_0": {}})
+    snapshot = actor.get_elasticity_metrics()
+    assert snapshot["observed_at"] == 42 and snapshot["consumed_groups_total"] == 1
+    assert actor.get_elasticity_metrics("val")["consumed_groups_total"] == 0
+    _stub_methods(actor, _reissue_inflight_prompts=lambda: 0, _ensure_coordinator=lambda: None)
+    actor.load_checkpoint(None, global_steps=1)
+    assert actor._consumed_groups_total == {} and actor._last_poll_time is None
+
+
+def test_get_elasticity_metrics_preserves_pr9573_dispatch_ordering(monkeypatch):
+    actor = _elasticity_loader()
+    monkeypatch.setattr(streaming_module.tq, "kv_clear", lambda **kwargs: None)
+    actor._dispatch_order = {"train": {"b": 0, "a": 1}}
+    actor.partitions["train"] = {"a_0_0": {}, "b_10_0": {}, "b_2_1": {}, "b_2_0": {}}
+    actor.prompt_global_steps["train"].update(a=4, b=5)
+    actor.get_elasticity_metrics()
+    selected, snapshot, _ = actor._select_prompt_uids("train", {"a", "b"}, 2)
+    assert selected == ["b", "a"]
+    batch = actor._materialize_batch("train", selected, snapshot)
+    assert batch.keys == ["b_2_0", "b_2_1", "b_10_0", "a_0_0"]
+    assert actor.get_elasticity_metrics()["consumed_groups_total"] == 2
